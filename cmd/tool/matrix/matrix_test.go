@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"gotest.tools/gotestsum/internal/merge"
 	"gotest.tools/gotestsum/testjson"
 	"gotest.tools/v3/assert"
 	"gotest.tools/v3/fs"
@@ -221,6 +222,61 @@ func TestRun(t *testing.T) {
 	assert.Equal(t, formatJSON(t, stdout), expectedMatrix)
 }
 
+func TestRun_PlanOut(t *testing.T) {
+	events := func(t *testing.T) string {
+		t.Helper()
+		var buf bytes.Buffer
+		encoder := json.NewEncoder(&buf)
+		for _, i := range []int{0, 1} {
+			elapsed := time.Duration(i+1) * 2 * time.Second
+			end := time.Now().Add(-5 * time.Second)
+			start := end.Add(-elapsed)
+
+			assert.NilError(t, encoder.Encode(testjson.TestEvent{
+				Time:    start,
+				Action:  testjson.ActionRun,
+				Package: "pkg" + strconv.Itoa(i),
+			}))
+			assert.NilError(t, encoder.Encode(testjson.TestEvent{
+				Time:    end,
+				Action:  testjson.ActionPass,
+				Package: "pkg" + strconv.Itoa(i),
+				Elapsed: elapsed.Seconds(),
+			}))
+		}
+		return buf.String()
+	}
+
+	dir := fs.NewDir(t, "timing-files",
+		fs.WithFile("report1.log", events(t)),
+		fs.WithFile("report2.log", events(t)))
+
+	stdout := new(bytes.Buffer)
+	opts := options{
+		numPartitions:      2,
+		timingFilesPattern: dir.Join("*.log"),
+		planOut:            dir.Join("plan.json"),
+		stdout:             stdout,
+		stdin:              strings.NewReader("pkg0\npkg1"),
+	}
+	err := run(opts)
+	assert.NilError(t, err)
+
+	raw, err := os.ReadFile(dir.Join("plan.json"))
+	assert.NilError(t, err)
+	plan := merge.Plan{}
+	assert.NilError(t, json.Unmarshal(raw, &plan))
+	assert.NilError(t, plan.Validate())
+	assert.Equal(t, len(plan.Shards), 2)
+
+	// The plan ID in the matrix output matches the ID of the written plan.
+	out := matrix{}
+	assert.NilError(t, json.Unmarshal(stdout.Bytes(), &out))
+	for _, partition := range out.Include {
+		assert.Equal(t, partition.Plan, plan.ID())
+	}
+}
+
 // expectedMatrix can be automatically updated by running tests with -update
 var expectedMatrix = `{
   "include": [
@@ -228,19 +284,22 @@ var expectedMatrix = `{
       "description": "0 - pkg2",
       "estimatedRuntime": "6s",
       "id": 0,
-      "packages": "pkg2"
+      "packages": "pkg2",
+      "plan": "86ef8a11c66262e19c5fb99a8c5e397ac0c6fa457ebfbdc7823a5872525783ba"
     },
     {
       "description": "1 - pkg1",
       "estimatedRuntime": "4s",
       "id": 1,
-      "packages": "pkg1"
+      "packages": "pkg1",
+      "plan": "86ef8a11c66262e19c5fb99a8c5e397ac0c6fa457ebfbdc7823a5872525783ba"
     },
     {
       "description": "2 - pkg0 and 1 others",
       "estimatedRuntime": "2s",
       "id": 2,
-      "packages": "pkg0 other"
+      "packages": "pkg0 other",
+      "plan": "86ef8a11c66262e19c5fb99a8c5e397ac0c6fa457ebfbdc7823a5872525783ba"
     }
   ]
 }`

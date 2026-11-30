@@ -26,6 +26,8 @@ source with `go install gotest.tools/gotestsum@latest`. To run without installin
   store the full verbose output of tests when less verbose output is printed to stdout using a compact [`--format`](#output-format).
 - [`--rerun-fails`](#re-running-failed-tests) - run failed (possibly flaky) tests again to avoid re-running the
   entire suite. Re-running individual tests can save significant time when working with flaky test suites.
+- [`gotestsum tool ci-matrix` and `gotestsum tool ci-merge`](#sharding-tests-across-parallel-ci-jobs) - split the
+  test packages into shards for a CI matrix, then merge the shard results into a single result with a unified exit code.
 
 **Local Development**
 - [`--watch`](#run-tests-when-a-file-is-saved) - every time a `.go` file is saved run the tests for the package that changed.
@@ -373,6 +375,52 @@ Use `git diff` to see the file changes.
 The next time tests are run using `--short` all the slow tests will be skipped.
 
 [testjson]: https://golang.org/cmd/test2json/
+
+
+### Sharding tests across parallel CI jobs
+
+`gotestsum tool ci-matrix` splits the test packages into shards for a CI matrix,
+and `gotestsum tool ci-merge` merges the results of all the shards back into a
+single result with a unified exit code.
+
+A setup job creates the shard plan and the matrix definition:
+
+```sh
+echo -n "matrix=" >> $GITHUB_OUTPUT
+go list ./... | gotestsum tool ci-matrix \
+    --timing-files ./timing/*.log --partitions 4 --plan-out plan.json >> $GITHUB_OUTPUT
+```
+
+Each test job runs its shard and uploads a manifest and the test2json event
+stream as an artifact. The manifest identifies the run, the plan, and the shard:
+
+```sh
+gotestsum --jsonfile events.log -- ${{ matrix.packages }}
+cat > manifest.json <<EOF
+{
+    "version": 1,
+    "runID": "${{ github.run_id }}-${{ github.run_attempt }}",
+    "planID": "${{ matrix.plan }}",
+    "shard": ${{ matrix.id }}
+}
+EOF
+```
+
+A final job downloads all the shard artifacts and merges them. The merge only
+combines artifacts from the same run, plan version, and plan. The run is not
+green unless every shard of the plan reported complete results and no test
+failed: a missing shard, or a shard that exited before running all its
+packages, is reported as a failure. Duplicate uploads of a shard are adopted
+only once.
+
+```sh
+gotestsum tool ci-merge --plan plan.json --artifacts './results/*' \
+    --junitfile merged/junit.xml --jsonfile merged/events.log
+```
+
+The command exits 0 when the merged run is green, 1 when it is not, and 3 when
+the artifacts cannot be merged (for example because they belong to different
+runs or plans).
 
 
 ### Run tests when a file is saved 

@@ -14,6 +14,7 @@ import (
 
 	"github.com/dnephin/pflag"
 	"gotest.tools/gotestsum/internal/log"
+	"gotest.tools/gotestsum/internal/merge"
 	"gotest.tools/gotestsum/testjson"
 )
 
@@ -34,6 +35,7 @@ func Run(name string, args []string) error {
 type options struct {
 	numPartitions      uint
 	timingFilesPattern string
+	planOut            string
 	debug              bool
 
 	// shims for testing
@@ -52,6 +54,8 @@ func setupFlags(name string) (*pflag.FlagSet, *options) {
 		"number of parallel partitions to create in the test matrix")
 	flags.StringVar(&opts.timingFilesPattern, "timing-files", "",
 		"glob pattern to match files that contain test2json events, ex: ./logs/*.log")
+	flags.StringVar(&opts.planOut, "plan-out", "",
+		"write the shard plan to this file, for use by 'gotestsum tool ci-merge --plan'")
 	flags.BoolVar(&opts.debug, "debug", false,
 		"enable debug logging")
 	return flags, opts
@@ -106,7 +110,35 @@ func run(opts options) error {
 	}
 
 	buckets := bucketPackages(packagePercentile(pkgTiming), pkgs, opts.numPartitions)
-	return writeMatrix(opts.stdout, buckets)
+	plan := shardPlan(buckets)
+	if opts.planOut != "" {
+		if err := writePlan(opts.planOut, plan); err != nil {
+			return err
+		}
+	}
+	return writeMatrix(opts.stdout, buckets, plan.ID())
+}
+
+// shardPlan builds the merge.Plan for the buckets, so that 'gotestsum tool
+// ci-merge' can later verify that every shard artifact belongs to this plan.
+func shardPlan(buckets []bucket) merge.Plan {
+	plan := merge.Plan{Version: merge.PlanVersion, Shards: make([]merge.Shard, len(buckets))}
+	for i, b := range buckets {
+		plan.Shards[i] = merge.Shard{Packages: b.Packages}
+	}
+	return plan
+}
+
+func writePlan(path string, plan merge.Plan) error {
+	raw, err := json.MarshalIndent(plan, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to json encode plan: %v", err)
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0o644); err != nil {
+		return fmt.Errorf("failed to write plan file: %v", err)
+	}
+	log.Infof("Wrote shard plan %v to %v", plan.ShortID(), path)
+	return nil
 }
 
 func readPackages(stdin io.Reader) ([]string, error) {
@@ -232,15 +264,19 @@ type Partition struct {
 	EstimatedRuntime string `json:"estimatedRuntime"`
 	Packages         string `json:"packages"`
 	Description      string `json:"description"`
+	// Plan is the ID of the shard plan the partition belongs to. Shard jobs
+	// use it as the planID in the manifest they write for ci-merge.
+	Plan string `json:"plan"`
 }
 
-func writeMatrix(out io.Writer, buckets []bucket) error {
+func writeMatrix(out io.Writer, buckets []bucket, planID string) error {
 	m := matrix{Include: make([]Partition, len(buckets))}
 	for i, bucket := range buckets {
 		p := Partition{
 			ID:               i,
 			EstimatedRuntime: bucket.Total.String(),
 			Packages:         strings.Join(bucket.Packages, " "),
+			Plan:             planID,
 		}
 		if len(bucket.Packages) > 0 {
 			var extra string
